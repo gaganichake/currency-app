@@ -1,8 +1,13 @@
+# Switch to pre-kubernetes branches currency-exchange-service (docker-step-01) and currency-conversion-service (docker-step-01) before
+# running this docker-compose file since usage of Eureka client and Zipkin/RabbitMQ was removed for Kubernetes setup.
 version: "3.7"
 
 services:
   currency-exchange:
-    image: currency/app-currency-exchange-service:0.0.1-SNAPSHOT
+    image: currency/currency-exchange-service:latest
+    build:
+      context: ../currency-exchange-service
+      dockerfile: Dockerfile
     mem_limit: 700m
     ports:
       - "8000:8000"
@@ -18,7 +23,10 @@ services:
       SPRING_RABBITMQ_HOST: rabbitmq
       SPRING_ZIPKIN_SENDER_TYPE: rabbit
   currency-conversion:
-    image: currency/app-currency-conversion-service:0.0.1-SNAPSHOT
+    image: currency/currency-conversion-service:latest
+    build:
+      context: ../currency-conversion-service
+      dockerfile: Dockerfile
     mem_limit: 700m
     ports:
       - "8100:8100"
@@ -34,7 +42,10 @@ services:
       SPRING_RABBITMQ_HOST: rabbitmq
       SPRING_ZIPKIN_SENDER_TYPE: rabbit
   api-gateway:
-    image: currency/app-api-gateway:0.0.1-SNAPSHOT
+    image: currency/api-gateway:latest
+    build:
+      context: ../api-gateway
+      dockerfile: Dockerfile
     mem_limit: 700m
     ports:
       - "8765:8765"
@@ -50,22 +61,25 @@ services:
       SPRING_RABBITMQ_HOST: rabbitmq
       SPRING_ZIPKIN_SENDER_TYPE: rabbit
   naming-server:
-    image: currency/app-naming-server:0.0.1-SNAPSHOT
+    image: currency/naming-server:latest
+    build:
+      context: ../naming-server
+      dockerfile: Dockerfile
     mem_limit: 700m
     ports:
-      - "8761:8761"
+      - "8761:8761" # http://localhost:8761
     networks:
       - currency-network
   zipkin-server:
     image: openzipkin/zipkin:2.23
     mem_limit: 700m
     ports:
-      - "9411:9411"
+      - "9411:9411" # http://localhost:9411/zipkin/
     networks:
       - currency-network
     depends_on:
       - rabbitmq
-    restart: always #Restart if there is a problem starting up  
+    restart: always # Restart if there is a problem starting up
     environment:
       RABBIT_URI: amqp://guest:guest@rabbitmq:5672
       SPRING_RABBITMQ_HOST: rabbitmq
@@ -74,7 +88,7 @@ services:
     mem_limit: 300m
     ports:
       - "5672:5672"
-      - "15672:15672"
+      - "15672:15672" # http://localhost:15672
     networks:
       - currency-network
 networks:

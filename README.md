@@ -1,286 +1,206 @@
-# All Currency Exchange Apps
+# HOWTO: Currency App Microservices
 
-## Required projects
-https://github.com/gaganichake/currency-conversion-service
+This repository is the **orchestration hub** for a set of Spring Boot / Spring Cloud microservices that convert amounts between currencies. It holds no application code. It contains:
 
-https://github.com/gaganichake/currency-exchange-service
+- `docker-compose.yaml`: builds and runs the whole stack
+- `run-docker-compose.sh`: shortcuts for starting the stack
+- `commands.md`: links to each service repo, plus Docker and Kubernetes command references
 
-https://github.com/gaganichake/limit-service
+---
 
-https://github.com/gaganichake/naming-server
+## 1. Overview of features
 
-https://github.com/gaganichake/spring-cloud-config-server
+| Feature | Provided by | Port |
+|---|---|---|
+| Currency exchange rates (stored in an in-memory H2 DB) | `currency-exchange-service` | 8000 |
+| Currency conversion (calls the exchange service via RestTemplate or Feign) | `currency-conversion-service` | 8100 |
+| Service discovery and registry (Eureka) | `naming-server` | 8761 |
+| Single entry point, routing, load balancing and URL rewriting (Spring Cloud Gateway) | `api-gateway` | 8765 |
+| Distributed tracing | Zipkin (`openzipkin/zipkin:2.23`) | 9411 |
+| Message broker that carries trace data to Zipkin | RabbitMQ (`rabbitmq:3.8.12-management`) | 5672 / 15672 |
+| Fault tolerance: Retry, Circuit Breaker, Rate Limiter, Bulkhead (Resilience4j) | `currency-exchange-service` | 8000 |
 
-https://github.com/gaganichake/api-gateway
+### Architecture
 
-https://github.com/gaganichake/git-localconfig-repo
+```
+                 ┌──────────────┐
+  client ──────► │ api-gateway  │ :8765
+                 └──────┬───────┘
+                        │  lb://  (looked up in Eureka)
+          ┌─────────────┴──────────────┐
+          ▼                            ▼
+┌─────────────────────┐  Feign  ┌─────────────────────┐
+│ currency-conversion │ ──────► │ currency-exchange   │
+│ :8100               │         │ :8000 (H2 database) │
+└─────────────────────┘         └─────────────────────┘
+          │  register                  │  register
+          └──────────► naming-server ◄─┘  :8761 (Eureka)
 
-# Docker commands
+ All services ──trace spans──► RabbitMQ :5672 ──► Zipkin :9411
+```
 
-### Run a docker image
+---
 
-docker run -p 5000:500 project/app-name:1.0.0.RELEASE
+## 2. Prerequisites
 
--p : port number. {Host Posr}:{Container Port}
+- Docker and Docker Compose
+- Java 8+ and Maven, if you want to run services outside Docker
+- These repositories cloned **next to this one**, because `docker-compose.yaml` builds them from `../<service>`:
 
--d : Run the container in the background
+```
+git/
+├── currency-app/                  ← this repo
+├── currency-exchange-service/
+├── currency-conversion-service/
+├── naming-server/
+└── api-gateway/
+```
 
---restart=always : Automatically Start the application container when starting docker
+```bash
+cd ..   # the parent folder of currency-app
+for r in currency-exchange-service currency-conversion-service naming-server api-gateway; do
+  git clone https://github.com/gaganichake/$r.git
+done
+```
 
--m 512m : How much maximum memory you want to allocate to this container
+Each service directory needs a `Dockerfile`. If the build packages a JAR first, run `mvn clean package` in each service before you build the images.
 
---cpu-quota: How much CPU Quota you want to allocate too this specific container. Max is 100%
+---
 
-### View docker logs
-Docker log
+## 3. Running the stack with Docker Compose
 
-### Show only running containers
-Docker container ls
+From this directory:
 
-### Show running containers as well as stopped containers
-Docker container ls -a
+```bash
+# Start everything. Images are built only if they do not exist yet.
+docker-compose up
 
-### Show all docker images
-Docker images
+# Force a rebuild of all images, e.g. after you change code
+docker-compose up --build
 
-### Stop a running container gracefully
-Docker container stop
+# Run in the background
+docker-compose up -d
 
-### Create tag for existing docker repository
-Docker tag project/app-name:1.0.0.RELEASE project/app-name:latest
+# Stop and remove the containers and the network
+docker-compose down
+```
 
-### Only download the image with “latest” tag. “latest” is default tag, if not specified
-Docker pull project/app-name
+`run-docker-compose.sh` lists the first two commands.
 
-### Search an image on Docker Hub
-Docker search mysql
+> Services start in dependency order, but Eureka registration takes 30–60 seconds. If the gateway returns `503` right after startup, wait a moment and try again.
 
-### Show difference layers of a docker image when created
-Docker image history < image ID or repository name>
+Each container is limited to 700 MB of memory (RabbitMQ to 300 MB). Give Docker at least 4 GB of memory.
 
-### Detailed in-depth information of an image
-Docker image inspect < image ID or repository name>
+---
 
-### Remove a docker image from local machine - not from registry.
-Docker image remove < image ID or repository name>
+## 4. Using the services
 
-### Pause a running container
-Docker container pause < image ID or repository name>
+Seed exchange rates (from `currency-exchange-service/src/main/resources/data.sql`):
 
-Docker container unpause < image ID or repository name>
-
-### Detailed in-depth information of a container
-Docker container inspect < image ID or repository name>
-
-### Remove all stopped containers from local machine.
-Docker container prune
-
-### Show container logs
-Docker container log -f < image ID or repository name>
-
-### Stop a running container forcefully
-Docker container kill < image ID or repository name>
-
-### See all events happening behind the scene in a Docker environment
-Docker events
-
-### Display the running top processes of a running container - PID, Use, Time, Command
-Docker top < image ID or repository name>
-
-### Show all the stats of all running container - Container ID/Name, CPU, Memory Usage/Limit, I/O, PIDS
-Docker stats
-
-### See all resource being manager by docker system
-Docker system df
-
-# Kubernetes Commands
-
-kubectl version
-
-kubectl create deployment hello-world-rest-api --image=in28min/hello-world-rest-api:0.0.1.RELEASE
-
-kubectl expose deployment hello-world-rest-api --type=LoadBalancer --port=80
-
-kubectl get deployments (or just deployment)
-
-kubectl scale deployment hello-world-rest-api --replicas=3
-
-kubectl autoscale deployment hello-world-rest-api --max=10 --cpu-percent=70
-
-kubectl edit deployment hello-world-rest-api #minReadySeconds: 15
-
-kubectl delete deployment hello-world-rest-api 
-
-curl http://localhost:8080/
-
-curl http://localhost:8080/hello-world
-
-curl http://localhost:8080/hello-world-bean
-
-kubectl get events (or just event)
-
-kubectl get events --sort.by=.metadata.creationTimestamp
-
-kubectl get pods (or just pod or just po)
-
-kubectl get pods -o wide
-
-kubectl explain pods
-
-kubectl describe pod hello-world-rest-api-58ff5dd898-9trh2
-
-kubectl delete pod hello-world-rest-api-58ff5dd898-62l9d
-
-kubectl get services (or just service or just svc)
-
-kubectl get service --all-namespaces
-
-kubectl delete service hello-world-rest-api
-
-kubectl get replicasets (or just replicaset) (or just rs)
-
-kubectl get explain replicaset
-
-kubectl get rs -o wide
-
-kubectl set image deployment hello-world-rest-api hello-world-rest-api=DUMMY_IMAGE:TEST
-
-kubectl set image deployment hello-world-rest-api hello-world-rest-api=in28min/hello-world-rest-api:0.0.2.RELEASE
-
-kubectl get componentstatuses
-
-# gcloud shell and kubectl
-
-gcloud container clusters get-credentials in28minutes-cluster --zone us-central1-a --project solid-course-258105
-
-kubectl create deployment hello-world-rest-api --image=in28min/hello-world-rest-api:0.0.1.RELEASE
-
-kubectl expose deployment hello-world-rest-api --type=LoadBalancer --port=8080
-
-kubectl set image deployment hello-world-rest-api hello-world-rest-api=DUMMY_IMAGE:TEST
-
-kubectl get events --sort-by=.metadata.creationTimestamp
-
-kubectl set image deployment hello-world-rest-api hello-world-rest-api=in28min/hello-world-rest-api:0.0.2.RELEASE
-
-kubectl get events --sort-by=.metadata.creationTimestamp
-
-kubectl get componentstatuses
-
-kubectl get pods --all-namespaces
-
-kubectl set image deployment hello-world-rest-api hello-world-rest-api=in28min/hello-world-rest-api:0.0.2.RELEASE
-
-kubectl get events --sort-by=.metadata.creationTimestamp
-
-kubectl get pods -o wide
-
-kubectl delete pod hello-world-rest-api-67c79fd44f-n6c7l
-
-kubectl get pods -o wide
-
-kubectl delete pod hello-world-rest-api-67c79fd44f-8bhdt
-
-# Working with Currency Exchange and Currency Conversion microservices
-
-gcloud container clusters get-credentials in28minutes-cluster --zone us-central1-c --project solid-course-258105
-
-docker login
-
-docker push in28min/mmv2-currency-exchange-service:0.0.11-SNAPSHOT
-
-docker push in28min/mmv2-currency-conversion-service:0.0.11-SNAPSHOT
-
-kubectl create deployment currency-exchange --image=in28min/mmv2-currency-exchange-service:0.0.11-SNAPSHOT
-
-kubectl expose deployment currency-exchange --type=LoadBalancer --port=8000
-
-kubectl get svc
-
-kubectl get services
-
-kubectl get pods
-
-kubectl get po
-
-kubectl get replicaset
-
-kubectl get rs
-
-kubectl get all
-
-kubectl create deployment currency-conversion --image=in28min/mmv2-currency-conversion-service:0.0.11-SNAPSHOT
+| From | To | Multiple |
+|---|---|---|
+| USD | INR | 75 |
+| EUR | INR | 85 |
+| AUD | INR | 80 |
+
+### 4.1 Calling the services directly
+
+```bash
+# Exchange rate
+curl http://localhost:8000/currency-exchange/from/USD/to/INR
+
+# Conversion using RestTemplate
+curl http://localhost:8100/currency-conversion/from/USD/to/INR/quantity/10
+
+# Conversion using the Feign client, which load-balances through Eureka
+curl http://localhost:8100/currency-conversion-feign/from/USD/to/INR/quantity/10
+```
+
+Each response includes an `environment` field that shows which instance and port served the request. Use it to check that load balancing works.
+
+### 4.2 Calling through the API Gateway (recommended)
+
+The gateway on port **8765** resolves each service name through Eureka (`lb://...`):
+
+| Gateway path | Routed to |
+|---|---|
+| `/currency-exchange/**` | `currency-exchange` |
+| `/currency-conversion/**` | `currency-conversion` |
+| `/currency-conversion-feign/**` | `currency-conversion` |
+| `/currency-conversion-new/**` | rewritten to `/currency-conversion-feign/**` on `currency-conversion` |
+| `/get` | `http://httpbin.org` (demo) |
+
+```bash
+curl http://localhost:8765/currency-exchange/from/EUR/to/INR
+curl http://localhost:8765/currency-conversion/from/USD/to/INR/quantity/10
+curl http://localhost:8765/currency-conversion-feign/from/AUD/to/INR/quantity/25
+curl http://localhost:8765/currency-conversion-new/from/USD/to/INR/quantity/10
+```
+
+### 4.3 Resilience4j demo endpoints (currency-exchange)
+
+| Endpoint | Pattern | Behavior |
+|---|---|---|
+| `/sample-api-demo-retry` | Retry | Up to 5 attempts with exponential backoff (3 s base), then a fallback |
+| `/sample-api-demo-circuit-breaker` | Circuit Breaker | Opens at a 50% failure rate and returns the fallback |
+| `/sample-api-demo-rate-limiter` | Rate Limiter | 2 calls per 10 s |
+| `/sample-api-demo-bulk-head` | Bulkhead | At most 5 concurrent calls |
+
+```bash
+curl http://localhost:8000/sample-api-demo-retry
+# Watch the circuit breaker open:
+watch -n 0.1 curl -s http://localhost:8000/sample-api-demo-circuit-breaker
+```
+
+### 4.4 Dashboards and consoles
+
+| UI | URL | Notes |
+|---|---|---|
+| Eureka dashboard | http://localhost:8761 | Lists the registered service instances |
+| Zipkin | http://localhost:9411/zipkin/ | Search traces by service name |
+| RabbitMQ management | http://localhost:15672 | Login `guest` / `guest` |
+| H2 console | http://localhost:8000/h2-console | JDBC URL `jdbc:h2:mem:testdb` |
+
+---
+
+## 5. Deploying to Kubernetes
+
+The `commands.md` has a step-by-step command reference for Kubernetes (GKE or a local cluster). In short:
+
+```bash
+# Push images to a registry the cluster can reach
+docker push <user>/currency-exchange-service:<tag>
+docker push <user>/currency-conversion-service:<tag>
+
+# Create the deployments and services
+kubectl create deployment currency-exchange   --image=<user>/currency-exchange-service:<tag>
+kubectl expose deployment currency-exchange   --type=LoadBalancer --port=8000
+kubectl create deployment currency-conversion --image=<user>/currency-conversion-service:<tag>
 kubectl expose deployment currency-conversion --type=LoadBalancer --port=8100
 
-kubectl get svc --watch
+# Tell the conversion service where the exchange service is
+kubectl create configmap currency-conversion \
+  --from-literal=CURRENCY_EXCHANGE_URI=http://currency-exchange
 
-# Using YAML for configuraton for deployment and service
-
-kubectl get deployments
-
-kubectl get deployment currency-exchange -o yaml >> deployment.yaml 
-
-kubectl get service currency-exchange -o yaml >> service.yaml
-
-(You may move all content of service.yaml at the end of deployment.yaml and delete service.yaml)
-(In deployment.xml update replicas: 1 to   replicas: 2)
-
-(You may move all content of service.yaml at the end of deployment.yaml and delete service.yaml)
-(In deployment.xml update replicas: 1 to   replicas: 2)
-
-kubectl diff -f deployment.yaml
-
-kubectl apply -f deployment.yaml
-
-(After executing 'apply', if you see a warnin or error, simple delete the old deployments using label)
-(Labels helps you delete pods, deployments, services, replicasets all at once)
-
-kubectl delete all -l app=currency-exchange
-
-kubectl delete all -l app=currency-conversion
-
-kubectl apply -f deployment.yaml
-
-kubectl logs currency-exchange-9fc6f979b-2gmn8
-
-kubectl logs -f currency-exchange-9fc6f979b-2gmn8 
-
-# Using ConfigMap YAML for environment variables
-
-kubectl create configmap currency-conversion --from-literal=CURRENCY_EXCHANGE_URI=http://currency-exchange
-
-kubectl get configmap
-
-kubectl get configmap currency-conversion -o yaml >> configmap.yaml
-
-(You may move all content of configmap.yaml at the end of deployment.yaml and delete configmap.yaml)
-
-watch -n 0.1 curl http://34.66.241.150:8100/currency-conversion-feign/from/USD/to/INR/quantity/10
-
-# Rollout history
-
-docker push in28min/mmv2-currency-conversion-service:0.0.12-SNAPSHOT
-
-docker push in28min/mmv2-currency-exchange-service:0.0.12-SNAPSHOT
-
-kubectl rollout history deployment currency-conversion
-
+# Scaling, rollouts and autoscaling
+kubectl scale deployment currency-exchange --replicas=2
 kubectl rollout history deployment currency-exchange
+kubectl autoscale deployment currency-exchange --min=1 --max=3 --cpu-percent=5
+```
 
-kubectl rollout undo deployment currency-exchange --to-revision=1
+In Kubernetes, the cluster's own service discovery takes the place of Eureka. The Feign client falls back to the `CURRENCY_EXCHANGE_SERVICE_HOST` environment variable that Kubernetes injects.
 
-# Auto Scaling
+See `commands.md` for the full Docker CLI cheat sheet, YAML-based deployments, ConfigMaps, rollouts and HPA commands.
 
-kubectl autoscale deployment currency-exchange --min=1 --max=3 --cpu-percent=5 
+---
 
-kubectl get hpa (Horizontal Pod Autoscaler)
+## 6. Troubleshooting
 
-kubectl top pod
-
-kubectl top nodes
-
-kubectl delete hpa currency-exchange
-
-kubectl diff -f deployment.yaml
-
-kubectl apply -f deployment.yaml
+| Symptom | Fix |
+|---|---|
+| `build context ../xyz not found` | Clone the missing service repo next to `currency-app` (see section 2). |
+| Gateway returns `503 Service Unavailable` | The services have not registered with Eureka yet. Wait 30–60 s and check http://localhost:8761. |
+| No traces in Zipkin | Check that RabbitMQ is up. Zipkin uses `restart: always` and retries until RabbitMQ is ready. |
+| Containers are killed (`OOMKilled`) | Give Docker more memory, or raise `mem_limit` in `docker-compose.yaml`. |
+| Code changes do not show up | Rebuild with `docker-compose up --build`. Repackage the JAR first if the Dockerfile copies a pre-built JAR. |
+| Port already in use | Stop the local process that uses 8000, 8100, 8761, 8765, 9411, 5672 or 15672, or change the host side of the port mapping. |
