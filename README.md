@@ -2,9 +2,19 @@
 
 This repository is the **orchestration hub** for a set of Spring Boot / Spring Cloud microservices that convert amounts between currencies. It holds no application code. It contains:
 
-- `docker-compose.yaml`: builds and runs the whole stack
-- `run-docker-compose.sh`: shortcuts for starting the stack
+- `docker-compose.yaml`: builds and runs the whole stack with Docker Compose (Spring Cloud setup with Eureka, Zipkin and RabbitMQ)
+- `kubernetes.yaml`: deploys the stack to Kubernetes (Kubernetes Services instead of Eureka, Zipkin tracing, autoscaling)
+- `run-docker-compose.sh`: Docker Compose commands for starting the stack and rebuilding one service
 - `commands.md`: links to each service repo, plus Docker and Kubernetes command references
+
+The two setups use different branches of the service repos:
+
+| Setup | `currency-exchange-service` / `currency-conversion-service` branch | Service discovery | Tracing |
+|---|---|---|---|
+| Docker Compose (section 3) | `docker-step-01` | Eureka (`naming-server`) | Zipkin via RabbitMQ |
+| Kubernetes (section 5) | `main` | Kubernetes Services | Zipkin over HTTP |
+
+`api-gateway` uses `main` in both setups.
 
 ---
 
@@ -44,8 +54,9 @@ This repository is the **orchestration hub** for a set of Spring Boot / Spring C
 ## 2. Prerequisites
 
 - Docker and Docker Compose
+- For the Kubernetes setup: Docker Desktop with Kubernetes turned on, and `kubectl`
 - Java 8+ and Maven, if you want to run services outside Docker
-- These repositories cloned **next to this one**, because `docker-compose.yaml` builds them from `../<service>`:
+- These repositories cloned **next to this one**, because both setups build them from `../<service>`:
 
 ```
 git/
@@ -63,11 +74,13 @@ for r in currency-exchange-service currency-conversion-service naming-server api
 done
 ```
 
-Each service directory needs a `Dockerfile`. If the build packages a JAR first, run `mvn clean package` in each service before you build the images.
+Each service has a multi-stage `Dockerfile` that runs the Maven build inside Docker, so you don't need to package a JAR first.
 
 ---
 
 ## 3. Running the stack with Docker Compose
+
+Switch `currency-exchange-service` and `currency-conversion-service` to their `docker-step-01` branches first. Their `main` branches have no Eureka client or RabbitMQ, and are for Kubernetes.
 
 From this directory:
 
@@ -85,11 +98,22 @@ docker-compose up -d
 docker-compose down
 ```
 
-`run-docker-compose.sh` lists the first two commands.
+All app images are tagged `0.0.1-SNAPSHOT`.
+
+To rebuild and restart one service after a code change, without stopping the others:
+
+```bash
+docker-compose up -d --build --no-deps api-gateway
+docker-compose logs -f api-gateway   # watch it start up
+```
+
+`run-docker-compose.sh` lists these commands.
 
 > The app services wait until the healthchecks for `naming-server` and `rabbitmq` pass. Registering with Eureka still takes another 30–60 seconds after that. If the gateway returns `503` right after startup, wait a moment and try again.
 
 Each container is limited to 700 MB of memory (RabbitMQ to 300 MB). Give Docker at least 4 GB of memory.
+
+The conversion service finds the exchange service through the `CURRENCY_EXCHANGE_URL` environment variable (`http://currency-exchange:8000`), which `docker-compose.yaml` sets. Inside a container, `localhost` is the container itself.
 
 ---
 
@@ -102,6 +126,8 @@ Seed exchange rates (from `currency-exchange-service/src/main/resources/data.sql
 | USD | INR | 75 |
 | EUR | INR | 85 |
 | AUD | INR | 80 |
+
+The examples use the Docker Compose setup. In the Kubernetes setup, only the gateway (port 8765) is published: use section 4.2, or `kubectl port-forward` (section 5) to reach a service directly.
 
 ### 4.1 Calling the services directly
 
@@ -120,7 +146,7 @@ Each response includes an `environment` field that shows which instance and port
 
 ### 4.2 Calling through the API Gateway (recommended)
 
-The gateway on port **8765** resolves each service name through Eureka (`lb://...`):
+The gateway on port **8765** forwards to each service. With Docker Compose it looks the service up in Eureka (`lb://...`); with Kubernetes it calls the Kubernetes Service URL (section 5). The routes are the same:
 
 | Gateway path | Routed to |
 |---|---|
@@ -155,7 +181,7 @@ watch -n 0.1 curl -s http://localhost:8000/sample-api-demo-circuit-breaker
 | UI | URL | Notes |
 |---|---|---|
 | Eureka dashboard | http://localhost:8761 | Lists the registered service instances |
-| Zipkin | http://localhost:9411/zipkin/ | Search traces by service name |
+| Zipkin | http://localhost:9411/zipkin/ | Search traces by service name (both setups) |
 | RabbitMQ management | http://localhost:15672 | Login `guest` / `guest` |
 | H2 console | http://localhost:8000/h2-console | JDBC URL `jdbc:h2:mem:testdb` |
 
@@ -163,32 +189,82 @@ watch -n 0.1 curl -s http://localhost:8000/sample-api-demo-circuit-breaker
 
 ## 5. Deploying to Kubernetes
 
-The `commands.md` has a step-by-step command reference for Kubernetes (GKE or a local cluster). In short:
+`kubernetes.yaml` is the Kubernetes counterpart of `docker-compose.yaml`: one file that deploys the whole stack. It is tested on Docker Desktop's Kubernetes (1.22).
 
-```bash
-# Push images to a registry the cluster can reach
-docker push <user>/currency-exchange-service:<tag>
-docker push <user>/currency-conversion-service:<tag>
+| Part | Kubernetes objects | Reachable at |
+|---|---|---|
+| `currency-exchange` | Deployment, `ClusterIP` Service, HorizontalPodAutoscaler | inside the cluster: `http://currency-exchange:8000` |
+| `currency-conversion` | Deployment, `ClusterIP` Service, ConfigMap, HorizontalPodAutoscaler | inside the cluster: `http://currency-conversion:8100` |
+| `api-gateway` | Deployment, `LoadBalancer` Service, ConfigMap | http://localhost:8765 (the single entry point) |
+| `zipkin` | Deployment, `LoadBalancer` Service, `tracing` ConfigMap | http://localhost:9411/zipkin/ |
 
-# Create the deployments and services
-kubectl create deployment currency-exchange   --image=<user>/currency-exchange-service:<tag>
-kubectl expose deployment currency-exchange   --type=LoadBalancer --port=8000
-kubectl create deployment currency-conversion --image=<user>/currency-conversion-service:<tag>
-kubectl expose deployment currency-conversion --type=LoadBalancer --port=8100
+Kubernetes Services do the service discovery and load balancing, so there is **no naming server or RabbitMQ**. The gateway's ConfigMap points its routes at the Kubernetes Services (`CURRENCY_EXCHANGE_ROUTE_URI`, `CURRENCY_CONVERSION_ROUTE_URI`) instead of `lb://` Eureka lookups, and turns off its Eureka client. Tracing is described below.
 
-# Tell the conversion service where the exchange service is
-kubectl create configmap currency-conversion \
-  --from-literal=CURRENCY_EXCHANGE_URI=http://currency-exchange
+**Autoscaling:** `currency-exchange` and `currency-conversion` each have a HorizontalPodAutoscaler that runs 1 to 3 pods and adds pods when average CPU passes 50% of the pod's CPU request (`100m`). Their Deployments have no `replicas` field, so `kubectl apply` doesn't override the autoscaler. After load drops, the autoscaler waits about 5 minutes before it removes pods.
 
-# Scaling, rollouts and autoscaling
-kubectl scale deployment currency-exchange --replicas=2
-kubectl rollout history deployment currency-exchange
-kubectl autoscale deployment currency-exchange --min=1 --max=3 --cpu-percent=5
+### Steps
+
+1. Switch `currency-exchange-service` and `currency-conversion-service` to their `main` branches (no Eureka or RabbitMQ).
+2. Stop the Docker Compose stack, which also uses port 8765: `docker-compose down`.
+3. Build the images into the local Docker daemon, which Docker Desktop's Kubernetes uses directly:
+
+   ```bash
+   docker build -t currency/currency-exchange-service:0.0.12-SNAPSHOT   ../currency-exchange-service
+   docker build -t currency/currency-conversion-service:0.0.12-SNAPSHOT ../currency-conversion-service
+   docker build -t currency/api-gateway:0.0.1-SNAPSHOT                  ../api-gateway
+   ```
+
+4. Install metrics-server once per cluster, so the autoscaler gets CPU readings. Docker Desktop needs `--kubelet-insecure-tls`:
+
+   ```bash
+   kubectl apply -f https://github.com/kubernetes-sigs/metrics-server/releases/download/v0.7.2/components.yaml
+   kubectl patch deployment metrics-server -n kube-system --type=json \
+     -p='[{"op":"add","path":"/spec/template/spec/containers/0/args/-","value":"--kubelet-insecure-tls"}]'
+   ```
+
+5. Deploy, and test through the gateway:
+
+   ```bash
+   kubectl apply -f kubernetes.yaml
+   kubectl get pods,svc,hpa
+   kubectl top pods    # CPU and memory per pod, from metrics-server
+   # then open http://localhost:9411/zipkin/ and click "Run Query" to see the traces
+   curl http://localhost:8765/currency-exchange/from/EUR/to/INR
+   curl http://localhost:8765/currency-conversion/from/USD/to/INR/quantity/10
+   curl http://localhost:8765/currency-conversion-proxy/from/AUD/to/INR/quantity/25
+   ```
+
+To update after a code change, rebuild the image and run `kubectl rollout restart deployment <name>`. To remove everything, run `kubectl delete -f kubernetes.yaml`.
+
+To reach a service directly, bypassing the gateway: `kubectl port-forward svc/currency-exchange 8000:8000`.
+
+### Tracing in Kubernetes
+
+All three apps send trace spans **straight to Zipkin over HTTP**. Without RabbitMQ there is one less thing to run.
+
+```
+client ──► api-gateway ──► currency-conversion ──► currency-exchange
+               │                   │                      │
+               └──────── trace spans over HTTP ───────────┴──► zipkin :9411
 ```
 
-In Kubernetes, the cluster's own service discovery takes the place of Eureka. The Feign client falls back to the `CURRENCY_EXCHANGE_SERVICE_HOST` environment variable that Kubernetes injects.
+How it is wired:
 
-See `commands.md` for the full Docker CLI cheat sheet, YAML-based deployments, ConfigMaps, rollouts and HPA commands.
+- **Zipkin** runs as a Deployment and a `LoadBalancer` Service named `zipkin` (`openzipkin/zipkin:2.23`, the same image as in Docker Compose). It keeps traces in memory, so they are lost when its pod restarts.
+- **The `tracing` ConfigMap** is read by all three apps. It sets `SPRING_ZIPKIN_BASEURL=http://zipkin:9411/` and `SPRING_ZIPKIN_SENDER_TYPE=web`. The `web` sender type matters for the gateway, which also has RabbitMQ on its classpath and would otherwise try to send spans there.
+- **The services** create trace IDs with Spring Cloud Sleuth, and send them with the `spring-cloud-sleuth-zipkin` dependency in `pom.xml` (on `main`). `spring-rabbit` stays commented out.
+- **The RestTemplate call** in `currency-conversion-service` uses a `RestTemplate` bean (`RestTemplateConfiguration`). Sleuth adds trace headers only to a `RestTemplate` that Spring creates; one made with `new RestTemplate()` would break the trace at the conversion service. The Feign client is traced automatically.
+
+A request through the gateway shows up in Zipkin as **one trace across `api-gateway`, `currency-conversion` and `currency-exchange`**, for both `/currency-conversion/...` (RestTemplate) and `/currency-conversion-proxy/...` (Feign).
+
+#### Other tracing options
+
+| Option | How | When to choose it |
+|---|---|---|
+| **Zipkin via RabbitMQ** (as in Docker Compose) | Add RabbitMQ as a Deployment and Service. Uncomment `spring-rabbit` in the services' `pom.xml`, and set `SPRING_ZIPKIN_SENDER_TYPE=rabbit` and `SPRING_RABBITMQ_HOST=rabbitmq`. Zipkin reads from the queue (`RABBIT_URI=amqp://guest:guest@rabbitmq:5672`). | You need spans buffered while Zipkin is down or restarting. It costs one more component to run and secure. |
+| **OpenTelemetry** (Micrometer Tracing) | Upgrade the services to Spring Boot 3, replace Sleuth with Micrometer Tracing and an OpenTelemetry exporter, and usually run an OpenTelemetry Collector that forwards to Zipkin, Jaeger or a hosted backend. | The current standard, and vendor-neutral. Sleuth only supports Spring Boot 2, so this is the long-term path, but it is a much bigger change (Boot 3, Java 17, `jakarta.*` packages). |
+
+See `commands.md` for the full Docker CLI and `kubectl` cheat sheet (GKE, rollouts, ConfigMaps, autoscaling).
 
 ---
 
@@ -198,7 +274,12 @@ See `commands.md` for the full Docker CLI cheat sheet, YAML-based deployments, C
 |---|---|
 | `build context ../xyz not found` | Clone the missing service repo next to `currency-app` (see section 2). |
 | Gateway returns `503 Service Unavailable` | The services have not registered with Eureka yet. Wait 30–60 s and check http://localhost:8761. |
-| No traces in Zipkin | Check that RabbitMQ is healthy (`docker-compose ps`). Zipkin starts only after the RabbitMQ healthcheck passes. |
+| No traces in Zipkin (Docker Compose) | Check that RabbitMQ is healthy (`docker-compose ps`). Zipkin starts only after the RabbitMQ healthcheck passes. |
 | Containers are killed (`OOMKilled`) | Give Docker more memory, or raise `mem_limit` in `docker-compose.yaml`. |
 | Code changes do not show up | Rebuild with `docker-compose up --build`. Repackage the JAR first if the Dockerfile copies a pre-built JAR. |
-| Port already in use | Stop the local process that uses 8000, 8100, 8761, 8765, 9411, 5672 or 15672, or change the host side of the port mapping. |
+| Port already in use | Stop the local process that uses 8000, 8100, 8761, 8765, 9411, 5672 or 15672, or change the host side of the port mapping. Docker Compose and Kubernetes both use 8765, so run only one setup at a time. |
+| Gateway returns `500` for a few seconds after one service restarts (Docker Compose) | The gateway still has the old container's address from Eureka. It refreshes within about 30 s. |
+| Pod is stuck in `ErrImageNeverPull` or `ImagePullBackOff` (Kubernetes) | Build the image with the exact tag in `kubernetes.yaml` (section 5, step 3). |
+| `kubectl get hpa` shows `<unknown>` as the target (Kubernetes) | Install metrics-server (section 5, step 4), and wait about a minute for the first readings. |
+| No traces in Zipkin (Kubernetes) | Check that the `zipkin` pod is ready (`kubectl get pods`) and the apps have `SPRING_ZIPKIN_BASEURL` (`kubectl exec deploy/currency-exchange -- env \| grep ZIPKIN`). Spans are sent in batches, so wait a few seconds after a request. |
+| Services in Kubernetes try to reach Eureka | `currency-exchange-service` and `currency-conversion-service` are on `docker-step-01`. Switch them to `main` and rebuild the images. |
