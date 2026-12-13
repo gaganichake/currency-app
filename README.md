@@ -87,7 +87,7 @@ docker-compose down
 
 `run-docker-compose.sh` lists the first two commands.
 
-> Services start in dependency order, but Eureka registration takes 30–60 seconds. If the gateway returns `503` right after startup, wait a moment and try again.
+> The app services wait until the healthchecks for `naming-server` and `rabbitmq` pass. Registering with Eureka still takes another 30–60 seconds after that. If the gateway returns `503` right after startup, wait a moment and try again.
 
 Each container is limited to 700 MB of memory (RabbitMQ to 300 MB). Give Docker at least 4 GB of memory.
 
@@ -126,15 +126,13 @@ The gateway on port **8765** resolves each service name through Eureka (`lb://..
 |---|---|
 | `/currency-exchange/**` | `currency-exchange` |
 | `/currency-conversion/**` | `currency-conversion` |
-| `/currency-conversion-feign/**` | `currency-conversion` |
-| `/currency-conversion-new/**` | rewritten to `/currency-conversion-feign/**` on `currency-conversion` |
+| `/currency-conversion-proxy/**` | rewritten to `/currency-conversion-feign/**` on `currency-conversion` (the Feign version) |
 | `/get` | `http://httpbin.org` (demo) |
 
 ```bash
 curl http://localhost:8765/currency-exchange/from/EUR/to/INR
 curl http://localhost:8765/currency-conversion/from/USD/to/INR/quantity/10
-curl http://localhost:8765/currency-conversion-feign/from/AUD/to/INR/quantity/25
-curl http://localhost:8765/currency-conversion-new/from/USD/to/INR/quantity/10
+curl http://localhost:8765/currency-conversion-proxy/from/AUD/to/INR/quantity/25
 ```
 
 ### 4.3 Resilience4j demo endpoints (currency-exchange)
@@ -200,7 +198,7 @@ See `commands.md` for the full Docker CLI cheat sheet, YAML-based deployments, C
 |---|---|
 | `build context ../xyz not found` | Clone the missing service repo next to `currency-app` (see section 2). |
 | Gateway returns `503 Service Unavailable` | The services have not registered with Eureka yet. Wait 30–60 s and check http://localhost:8761. |
-| No traces in Zipkin | Check that RabbitMQ is up. Zipkin uses `restart: always` and retries until RabbitMQ is ready. |
+| No traces in Zipkin | Check that RabbitMQ is healthy (`docker-compose ps`). Zipkin starts only after the RabbitMQ healthcheck passes. |
 | Containers are killed (`OOMKilled`) | Give Docker more memory, or raise `mem_limit` in `docker-compose.yaml`. |
 | Code changes do not show up | Rebuild with `docker-compose up --build`. Repackage the JAR first if the Dockerfile copies a pre-built JAR. |
 | Port already in use | Stop the local process that uses 8000, 8100, 8761, 8765, 9411, 5672 or 15672, or change the host side of the port mapping. |

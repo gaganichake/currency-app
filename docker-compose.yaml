@@ -1,10 +1,10 @@
-# Switch to pre-kubernetes branches currency-exchange-service (docker-step-01) and currency-conversion-service (docker-step-01) before
-# running this docker-compose file since usage of Eureka client and Zipkin/RabbitMQ was removed for Kubernetes setup.
-version: "3.7"
+# Switch to pre-kubernetes branches for currency-exchange-service (docker-step-01)
+# and currency-conversion-service (docker-step-01) before running this docker-compose file
+# since usage of Eureka client and Zipkin/RabbitMQ was removed for Kubernetes setup.
 
 services:
   currency-exchange:
-    image: currency/currency-exchange-service:latest
+    image: currency/currency-exchange-service:0.0.1-SNAPSHOT
     build:
       context: ../currency-exchange-service
       dockerfile: Dockerfile
@@ -14,8 +14,10 @@ services:
     networks:
       - currency-network
     depends_on:
-      - naming-server
-      - rabbitmq
+      naming-server:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
     environment:
       EUREKA.CLIENT.SERVICEURL.DEFAULTZONE: http://naming-server:8761/eureka
       SPRING.ZIPKIN.BASEURL: http://zipkin-server:9411/
@@ -23,7 +25,7 @@ services:
       SPRING_RABBITMQ_HOST: rabbitmq
       SPRING_ZIPKIN_SENDER_TYPE: rabbit
   currency-conversion:
-    image: currency/currency-conversion-service:latest
+    image: currency/currency-conversion-service:0.0.1-SNAPSHOT
     build:
       context: ../currency-conversion-service
       dockerfile: Dockerfile
@@ -33,16 +35,19 @@ services:
     networks:
       - currency-network
     depends_on:
-      - naming-server
-      - rabbitmq
+      naming-server:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
     environment:
       EUREKA.CLIENT.SERVICEURL.DEFAULTZONE: http://naming-server:8761/eureka
       SPRING.ZIPKIN.BASEURL: http://zipkin-server:9411/
       RABBIT_URI: amqp://guest:guest@rabbitmq:5672
       SPRING_RABBITMQ_HOST: rabbitmq
       SPRING_ZIPKIN_SENDER_TYPE: rabbit
+      CURRENCY_EXCHANGE_URL: http://currency-exchange:8000
   api-gateway:
-    image: currency/api-gateway:latest
+    image: currency/api-gateway:0.0.1-SNAPSHOT
     build:
       context: ../api-gateway
       dockerfile: Dockerfile
@@ -52,8 +57,10 @@ services:
     networks:
       - currency-network
     depends_on:
-      - naming-server
-      - rabbitmq
+      naming-server:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
     environment:
       EUREKA.CLIENT.SERVICEURL.DEFAULTZONE: http://naming-server:8761/eureka
       SPRING.ZIPKIN.BASEURL: http://zipkin-server:9411/
@@ -61,7 +68,7 @@ services:
       SPRING_RABBITMQ_HOST: rabbitmq
       SPRING_ZIPKIN_SENDER_TYPE: rabbit
   naming-server:
-    image: currency/naming-server:latest
+    image: currency/naming-server:0.0.1-SNAPSHOT
     build:
       context: ../naming-server
       dockerfile: Dockerfile
@@ -70,6 +77,12 @@ services:
       - "8761:8761" # http://localhost:8761
     networks:
       - currency-network
+    healthcheck:
+      test: ["CMD", "curl", "-fs", "http://localhost:8761/actuator/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
   zipkin-server:
     image: openzipkin/zipkin:2.23
     mem_limit: 700m
@@ -78,7 +91,8 @@ services:
     networks:
       - currency-network
     depends_on:
-      - rabbitmq
+      rabbitmq:
+        condition: service_healthy
     restart: always # Restart if there is a problem starting up
     environment:
       RABBIT_URI: amqp://guest:guest@rabbitmq:5672
@@ -87,9 +101,15 @@ services:
     image: rabbitmq:3.8.12-management
     mem_limit: 300m
     ports:
-      - "5672:5672"
-      - "15672:15672" # http://localhost:15672
+      - "127.0.0.1:5672:5672"
+      - "127.0.0.1:15672:15672" # http://localhost:15672
     networks:
       - currency-network
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
 networks:
   currency-network:

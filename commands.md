@@ -105,13 +105,24 @@ https://github.com/gaganichake/api-gateway
 
 `kubectl expose deployment hello-world-rest-api --type=LoadBalancer --port=80`
 
+#### Common Flags
+
+* -f deployment.yaml: Points kubectl directly to your deployment manifest so it automatically reads the deployment's name and pod labels.
+* --type: Determines how the service is exposed:
+  * ClusterIP (Default): Exposes the service only inside the cluster.
+  * NodePort: Exposes the service on each node's IP at a static port (30000–32767).
+  * LoadBalancer: Provisions an external IP via a cloud provider's load balancer.
+* --port: The port that the Kubernetes Service will listen on.
+* --target-port: The port your container is actually listening on inside the pod (if omitted, it defaults to match --port).
+* --name: (Optional) Gives the new Service a custom name instead of inheriting the Deployment's name.
+* 
 `kubectl get deployments` (or just deployment)
 
 `kubectl scale deployment hello-world-rest-api --replicas=3`
 
 `kubectl autoscale deployment hello-world-rest-api --max=10 --cpu-percent=70`
 
-`kubectl edit deployment hello-world-rest-api #minReadySeconds: 15
+`kubectl edit deployment hello-world-rest-api #minReadySeconds: 15`
 
 `kubectl delete deployment hello-world-rest-api `
 
@@ -205,6 +216,9 @@ https://github.com/gaganichake/api-gateway
 
 `kubectl expose deployment currency-exchange --type=LoadBalancer --port=8000`
 
+##### If you already have a deployment.yaml file, you can use the below command to create deployment and service in one go.
+`kubectl expose -f deployment.yaml --type=LoadBalancer --port=8000 --target-port=8000`
+
 `kubectl get svc`
 
 `kubectl get services`
@@ -225,7 +239,7 @@ https://github.com/gaganichake/api-gateway
 
 `kubectl get svc --watch`
 
-# Using YAML for configuration for deployment and service
+# Using YAML for configuration for deployment and service (Best Practice)
 
 `kubectl get deployments`
 
@@ -234,6 +248,8 @@ https://github.com/gaganichake/api-gateway
 `kubectl get service currency-exchange -o yaml >> service.yaml`
 
 (You may move all content of service.yaml at the end of deployment.yaml and delete service.yaml)
+
+(You can generate that YAML without applying it by adding `--dry-run=client -o yaml`)
 
 (In deployment.yaml update replicas: 1 to   replicas: 2)
 
@@ -283,7 +299,7 @@ https://github.com/gaganichake/api-gateway
 
 `kubectl autoscale deployment currency-exchange --min=1 --max=3 --cpu-percent=5 `
 
-`kubectl get hpa (Horizontal Pod Autoscaler)`
+`kubectl get hpa` (Horizontal Pod Autoscaler)
 
 `kubectl top pod`
 
