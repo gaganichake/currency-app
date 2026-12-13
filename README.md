@@ -12,7 +12,7 @@ The two setups use different branches of the service repos:
 | Setup | `currency-exchange-service` / `currency-conversion-service` branch | Service discovery | Tracing |
 |---|---|---|---|
 | Docker Compose (section 3) | `docker-step-01` | Eureka (`naming-server`) | Zipkin via RabbitMQ |
-| Kubernetes (section 5) | `main` | Kubernetes Services | Zipkin over HTTP |
+| Kubernetes (section 5) | `main` | Kubernetes Services | Zipkin via RabbitMQ (optional: over HTTP) |
 
 `api-gateway` uses `main` in both setups.
 
@@ -80,7 +80,7 @@ Each service has a multi-stage `Dockerfile` that runs the Maven build inside Doc
 
 ## 3. Running the stack with Docker Compose
 
-Switch `currency-exchange-service` and `currency-conversion-service` to their `docker-step-01` branches first. Their `main` branches have no Eureka client or RabbitMQ, and are for Kubernetes.
+Switch `currency-exchange-service` and `currency-conversion-service` to their `docker-step-01` branches first. Their `main` branches have no Eureka client, and are for Kubernetes.
 
 From this directory:
 
@@ -197,14 +197,15 @@ watch -n 0.1 curl -s http://localhost:8000/sample-api-demo-circuit-breaker
 | `currency-conversion` | Deployment, `ClusterIP` Service, ConfigMap, HorizontalPodAutoscaler | inside the cluster: `http://currency-conversion:8100` |
 | `api-gateway` | Deployment, `LoadBalancer` Service, ConfigMap | http://localhost:8765 (the single entry point) |
 | `zipkin` | Deployment, `LoadBalancer` Service, `tracing` ConfigMap | http://localhost:9411/zipkin/ |
+| `rabbitmq` (optional) | Deployment, `ClusterIP` Service | inside the cluster: `rabbitmq:5672`; management UI through `kubectl port-forward svc/rabbitmq 15672:15672` |
 
-Kubernetes Services do the service discovery and load balancing, so there is **no naming server or RabbitMQ**. The gateway's ConfigMap points its routes at the Kubernetes Services (`CURRENCY_EXCHANGE_ROUTE_URI`, `CURRENCY_CONVERSION_ROUTE_URI`) instead of `lb://` Eureka lookups, and turns off its Eureka client. Tracing is described below.
+Kubernetes Services do the service discovery and load balancing, so there is **no naming server**. The gateway's ConfigMap points its routes at the Kubernetes Services (`CURRENCY_EXCHANGE_ROUTE_URI`, `CURRENCY_CONVERSION_ROUTE_URI`) instead of `lb://` Eureka lookups, and turns off its Eureka client. Tracing is described below.
 
 **Autoscaling:** `currency-exchange` and `currency-conversion` each have a HorizontalPodAutoscaler that runs 1 to 3 pods and adds pods when average CPU passes 50% of the pod's CPU request (`100m`). Their Deployments have no `replicas` field, so `kubectl apply` doesn't override the autoscaler. After load drops, the autoscaler waits about 5 minutes before it removes pods.
 
 ### Steps
 
-1. Switch `currency-exchange-service` and `currency-conversion-service` to their `main` branches (no Eureka or RabbitMQ).
+1. Switch `currency-exchange-service` and `currency-conversion-service` to their `main` branches (no Eureka).
 2. Stop the Docker Compose stack, which also uses port 8765: `docker-compose down`.
 3. Build the images into the local Docker daemon, which Docker Desktop's Kubernetes uses directly:
 
@@ -240,28 +241,56 @@ To reach a service directly, bypassing the gateway: `kubectl port-forward svc/cu
 
 ### Tracing in Kubernetes
 
-All three apps send trace spans **straight to Zipkin over HTTP**. Without RabbitMQ there is one less thing to run.
+As in Docker Compose, all three apps send trace spans **through RabbitMQ to Zipkin**:
 
 ```
 client ──► api-gateway ──► currency-conversion ──► currency-exchange
                │                   │                      │
-               └──────── trace spans over HTTP ───────────┴──► zipkin :9411
+               └──────────── trace spans ─────────────────┴──► rabbitmq :5672 ──► zipkin :9411
 ```
 
 How it is wired:
 
-- **Zipkin** runs as a Deployment and a `LoadBalancer` Service named `zipkin` (`openzipkin/zipkin:2.23`, the same image as in Docker Compose). It keeps traces in memory, so they are lost when its pod restarts.
-- **The `tracing` ConfigMap** is read by all three apps. It sets `SPRING_ZIPKIN_BASEURL=http://zipkin:9411/` and `SPRING_ZIPKIN_SENDER_TYPE=web`. The `web` sender type matters for the gateway, which also has RabbitMQ on its classpath and would otherwise try to send spans there.
-- **The services** create trace IDs with Spring Cloud Sleuth, and send them with the `spring-cloud-sleuth-zipkin` dependency in `pom.xml` (on `main`). `spring-rabbit` stays commented out.
+- **RabbitMQ** (`rabbitmq:3.8.12-management`, the same image as in Docker Compose) runs as a Deployment and an internal Service named `rabbitmq`. Spans wait in its `zipkin` queue until Zipkin reads them. Its management UI is at http://localhost:15672 (`guest` / `guest`) after `kubectl port-forward svc/rabbitmq 15672:15672`.
+- **Zipkin** (`openzipkin/zipkin:2.23`) runs as a Deployment and a `LoadBalancer` Service named `zipkin`. `RABBIT_URI` makes it read from the queue, and an init container makes it wait for RabbitMQ, as `depends_on` does in Docker Compose. Zipkin keeps traces in memory, so they are lost when its pod restarts.
+- **The `tracing` ConfigMap** is read by all three apps:
+
+  | Setting | Value | Purpose |
+  |---|---|---|
+  | `SPRING_ZIPKIN_SENDER_TYPE` | `rabbit` | Send spans through RabbitMQ. Set to `web` to send them straight to Zipkin over HTTP. |
+  | `SPRING_RABBITMQ_HOST` | `rabbitmq` | Where the `rabbit` sender connects. |
+  | `SPRING_ZIPKIN_BASEURL` | `http://zipkin:9411/` | Where the `web` sender connects. |
+  | `MANAGEMENT_HEALTH_RABBIT_ENABLED` | `false` | Keeps RabbitMQ out of `/actuator/health`, so a broker outage can't make Kubernetes restart the apps. |
+
+- **The services** create trace IDs with Spring Cloud Sleuth. They send them with the `spring-cloud-sleuth-zipkin` and `spring-rabbit` dependencies in `pom.xml` (on `main`).
 - **The RestTemplate call** in `currency-conversion-service` uses a `RestTemplate` bean (`RestTemplateConfiguration`). Sleuth adds trace headers only to a `RestTemplate` that Spring creates; one made with `new RestTemplate()` would break the trace at the conversion service. The Feign client is traced automatically.
 
 A request through the gateway shows up in Zipkin as **one trace across `api-gateway`, `currency-conversion` and `currency-exchange`**, for both `/currency-conversion/...` (RestTemplate) and `/currency-conversion-proxy/...` (Feign).
+
+#### Why RabbitMQ for tracing
+
+| Advantage | What it means here |
+|---|---|
+| **Buffering** | If Zipkin is down, restarting or being upgraded, spans wait in the queue instead of being dropped. With the HTTP sender, spans sent while Zipkin is unavailable are lost. |
+| **Decoupling** | The apps only need to reach RabbitMQ. Zipkin can move, scale or be replaced without changing the apps. |
+| **Smoothing load spikes** | A burst of traffic produces a burst of spans. The queue absorbs it, and Zipkin reads at its own pace instead of being overloaded. |
+| **Same setup as Docker Compose** | Both setups send spans the same way, so what you learn in one applies to the other. |
+
+#### RabbitMQ is optional
+
+Zipkin also accepts spans over HTTP, so tracing works without RabbitMQ. To switch:
+
+1. In the `tracing` ConfigMap, set `SPRING_ZIPKIN_SENDER_TYPE: web`.
+2. Optionally, remove the `rabbitmq` Deployment and Service, and remove `RABBIT_URI` and the `wait-for-rabbitmq` init container from the `zipkin` Deployment.
+3. Run `kubectl apply -f kubernetes.yaml`, then `kubectl rollout restart deployment currency-exchange currency-conversion api-gateway`. Pods only read ConfigMap values when they start.
+
+Without RabbitMQ there is one less component to run, monitor and secure, and spans reach Zipkin slightly sooner. The cost is losing the buffering above. For a local demo either way works; RabbitMQ matters more when Zipkin isn't always available.
 
 #### Other tracing options
 
 | Option | How | When to choose it |
 |---|---|---|
-| **Zipkin via RabbitMQ** (as in Docker Compose) | Add RabbitMQ as a Deployment and Service. Uncomment `spring-rabbit` in the services' `pom.xml`, and set `SPRING_ZIPKIN_SENDER_TYPE=rabbit` and `SPRING_RABBITMQ_HOST=rabbitmq`. Zipkin reads from the queue (`RABBIT_URI=amqp://guest:guest@rabbitmq:5672`). | You need spans buffered while Zipkin is down or restarting. It costs one more component to run and secure. |
+| **Zipkin over HTTP** (no RabbitMQ) | See "RabbitMQ is optional" above. | The simplest setup, when losing spans while Zipkin is down is acceptable. |
 | **OpenTelemetry** (Micrometer Tracing) | Upgrade the services to Spring Boot 3, replace Sleuth with Micrometer Tracing and an OpenTelemetry exporter, and usually run an OpenTelemetry Collector that forwards to Zipkin, Jaeger or a hosted backend. | The current standard, and vendor-neutral. Sleuth only supports Spring Boot 2, so this is the long-term path, but it is a much bigger change (Boot 3, Java 17, `jakarta.*` packages). |
 
 See `commands.md` for the full Docker CLI and `kubectl` cheat sheet (GKE, rollouts, ConfigMaps, autoscaling).
@@ -281,5 +310,6 @@ See `commands.md` for the full Docker CLI and `kubectl` cheat sheet (GKE, rollou
 | Gateway returns `500` for a few seconds after one service restarts (Docker Compose) | The gateway still has the old container's address from Eureka. It refreshes within about 30 s. |
 | Pod is stuck in `ErrImageNeverPull` or `ImagePullBackOff` (Kubernetes) | Build the image with the exact tag in `kubernetes.yaml` (section 5, step 3). |
 | `kubectl get hpa` shows `<unknown>` as the target (Kubernetes) | Install metrics-server (section 5, step 4), and wait about a minute for the first readings. |
-| No traces in Zipkin (Kubernetes) | Check that the `zipkin` pod is ready (`kubectl get pods`) and the apps have `SPRING_ZIPKIN_BASEURL` (`kubectl exec deploy/currency-exchange -- env \| grep ZIPKIN`). Spans are sent in batches, so wait a few seconds after a request. |
+| No traces in Zipkin (Kubernetes) | Check that the `rabbitmq` and `zipkin` pods are ready (`kubectl get pods`), and that the apps have the `tracing` settings (`kubectl exec deploy/currency-exchange -- env \| grep -E 'ZIPKIN\|RABBIT'`). After changing the ConfigMap, restart the apps. Spans are sent in batches, so wait a few seconds after a request. |
+| `zipkin` pod stays in `Init:0/1` (Kubernetes) | It is waiting for RabbitMQ. Check the `rabbitmq` pod with `kubectl logs deploy/rabbitmq`. |
 | Services in Kubernetes try to reach Eureka | `currency-exchange-service` and `currency-conversion-service` are on `docker-step-01`. Switch them to `main` and rebuild the images. |

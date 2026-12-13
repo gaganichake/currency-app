@@ -1,12 +1,16 @@
 # Kubernetes setup for the currency microservices: the Kubernetes counterpart of docker-compose.yaml.
 #
 # Uses the 'main' branches of currency-exchange-service and currency-conversion-service, which have
-# no Eureka client and no RabbitMQ. Kubernetes Services do the service discovery and load
-# balancing, so there is no naming-server or RabbitMQ here. Trace spans go straight to Zipkin over HTTP.
+# no Eureka client. Kubernetes Services do the service discovery and load balancing, so there is no
+# naming-server here. Trace spans go through RabbitMQ to Zipkin, as in docker-compose.yaml.
 #
 #   client ──► api-gateway :8765 (LoadBalancer) ──► currency-conversion :8100 ──► currency-exchange :8000
 #                                               └──────────────────────────────► currency-exchange :8000
-#   all three ──trace spans (HTTP)──► zipkin :9411 (LoadBalancer, UI at http://localhost:9411/zipkin/)
+#   all three ──trace spans──► rabbitmq :5672 ──► zipkin :9411 (LoadBalancer, UI at http://localhost:9411/zipkin/)
+#
+# RabbitMQ is optional. To send spans straight to Zipkin over HTTP instead, set
+# SPRING_ZIPKIN_SENDER_TYPE to "web" in the 'tracing' ConfigMap; the rabbitmq objects can then be removed
+# (and RABBIT_URI and the init container from the zipkin Deployment).
 #
 # Build the images into the local Docker daemon (Docker Desktop's Kubernetes uses it directly):
 #   docker build -t currency/currency-exchange-service:0.0.12-SNAPSHOT   ../currency-exchange-service
@@ -24,8 +28,72 @@ kind: ConfigMap
 metadata:
   name: tracing # read by all three apps (envFrom)
 data:
-  SPRING_ZIPKIN_BASEURL: http://zipkin:9411/
-  SPRING_ZIPKIN_SENDER_TYPE: web # send spans over HTTP; no RabbitMQ needed
+  SPRING_ZIPKIN_SENDER_TYPE: rabbit # "rabbit": through RabbitMQ (buffered). "web": straight to Zipkin over HTTP.
+  SPRING_RABBITMQ_HOST: rabbitmq # used by the rabbit sender (default user guest/guest, port 5672)
+  SPRING_ZIPKIN_BASEURL: http://zipkin:9411/ # used by the web sender
+  # Tracing must not decide whether a pod is healthy: leave RabbitMQ out of /actuator/health.
+  MANAGEMENT_HEALTH_RABBIT_ENABLED: "false"
+---
+# RabbitMQ: queues trace spans for Zipkin (queue "zipkin"). Internal only.
+# Management UI: kubectl port-forward svc/rabbitmq 15672:15672, then http://localhost:15672 (guest/guest).
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: rabbitmq
+  labels:
+    app: rabbitmq
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: rabbitmq
+  template:
+    metadata:
+      labels:
+        app: rabbitmq
+    spec:
+      containers:
+        - name: rabbitmq
+          image: rabbitmq:3.8.12-management # same image as docker-compose.yaml
+          imagePullPolicy: IfNotPresent
+          ports:
+            - containerPort: 5672
+            - containerPort: 15672
+          resources:
+            requests:
+              memory: 128Mi
+            limits:
+              memory: 300Mi
+          readinessProbe:
+            exec:
+              command: ["rabbitmq-diagnostics", "-q", "ping"]
+            initialDelaySeconds: 10
+            periodSeconds: 10
+            timeoutSeconds: 5
+          livenessProbe:
+            exec:
+              command: ["rabbitmq-diagnostics", "-q", "ping"]
+            initialDelaySeconds: 60
+            periodSeconds: 30
+            timeoutSeconds: 10
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: rabbitmq
+  labels:
+    app: rabbitmq
+spec:
+  type: ClusterIP
+  selector:
+    app: rabbitmq
+  ports:
+    - name: amqp
+      port: 5672
+      targetPort: 5672
+    - name: management
+      port: 15672
+      targetPort: 15672
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -43,12 +111,19 @@ spec:
       labels:
         app: zipkin
     spec:
+      initContainers: # wait for RabbitMQ, as depends_on does in docker-compose.yaml
+        - name: wait-for-rabbitmq
+          image: busybox:1.36
+          command: ["sh", "-c", "until nc -z rabbitmq 5672; do echo waiting for rabbitmq; sleep 2; done"]
       containers:
         - name: zipkin
           image: openzipkin/zipkin:2.23 # keeps traces in memory: they are lost when the pod restarts
           imagePullPolicy: IfNotPresent
           ports:
             - containerPort: 9411
+          env:
+            - name: RABBIT_URI # read spans from RabbitMQ; Zipkin still accepts spans over HTTP as well
+              value: amqp://guest:guest@rabbitmq:5672
           resources:
             requests:
               memory: 256Mi
@@ -266,10 +341,8 @@ data:
   # Route straight to the Kubernetes Services instead of lb:// (Eureka) lookups.
   CURRENCY_EXCHANGE_ROUTE_URI: http://currency-exchange:8000
   CURRENCY_CONVERSION_ROUTE_URI: http://currency-conversion:8100
-  # The gateway image still contains the Eureka client and RabbitMQ; turn them off here.
-  # (Zipkin stays on: the 'tracing' ConfigMap makes it send spans over HTTP instead of RabbitMQ.)
+  # The gateway image still contains the Eureka client; turn it off here. Tracing settings are in 'tracing'.
   EUREKA_CLIENT_ENABLED: "false"
-  MANAGEMENT_HEALTH_RABBIT_ENABLED: "false" # otherwise /actuator/health is DOWN without RabbitMQ
   MANAGEMENT_ENDPOINT_HEALTH_PROBES_ENABLED: "true"
 ---
 apiVersion: apps/v1
