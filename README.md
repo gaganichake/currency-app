@@ -54,7 +54,7 @@ The two setups use different branches of the service repos:
 ## 2. Prerequisites
 
 - Docker and Docker Compose
-- For the Kubernetes setup: Docker Desktop with Kubernetes turned on, and `kubectl`
+- For the Kubernetes setup: Docker Desktop 4.102 or later with Kubernetes turned on (cluster provisioning method "kind", 1 node), and `kubectl` 1.34 or later
 - Java 8+ and Maven, if you want to run services outside Docker
 - These repositories cloned **next to this one**, because both setups build them from `../<service>`:
 
@@ -189,7 +189,7 @@ watch -n 0.1 curl -s http://localhost:8000/sample-api-demo-circuit-breaker
 
 ## 5. Deploying to Kubernetes
 
-`kubernetes.yaml` is the Kubernetes counterpart of `docker-compose.yaml`: one file that deploys the whole stack. It is tested on Docker Desktop's Kubernetes (1.22).
+`kubernetes.yaml` is the Kubernetes counterpart of `docker-compose.yaml`: one file that deploys the whole stack. It is tested on Docker Desktop 4.102's Kubernetes (1.35.8, one node). It needs Kubernetes 1.23 or later, because the autoscalers use the `autoscaling/v2` API.
 
 | Part | Kubernetes objects | Reachable at |
 |---|---|---|
@@ -215,10 +215,10 @@ Kubernetes Services do the service discovery and load balancing, so there is **n
    docker build -t currency/api-gateway:0.0.1-SNAPSHOT                  ../api-gateway
    ```
 
-4. Install metrics-server once per cluster, so the autoscaler gets CPU readings. Docker Desktop needs `--kubelet-insecure-tls`:
+4. Install metrics-server once per cluster, so the autoscaler gets CPU readings. Reinstall it whenever Docker Desktop recreates the cluster (for example after an upgrade or a change to the number of nodes). Docker Desktop needs `--kubelet-insecure-tls`:
 
    ```bash
-   kubectl apply -f https://github.com/kubernetes-sigs/metrics-server/releases/download/v0.7.2/components.yaml
+   kubectl apply -f https://github.com/kubernetes-sigs/metrics-server/releases/latest/download/components.yaml
    kubectl patch deployment metrics-server -n kube-system --type=json \
      -p='[{"op":"add","path":"/spec/template/spec/containers/0/args/-","value":"--kubelet-insecure-tls"}]'
    ```
@@ -312,4 +312,7 @@ See `commands.md` for the full Docker CLI and `kubectl` cheat sheet (GKE, rollou
 | `kubectl get hpa` shows `<unknown>` as the target (Kubernetes) | Install metrics-server (section 5, step 4), and wait about a minute for the first readings. |
 | No traces in Zipkin (Kubernetes) | Check that the `rabbitmq` and `zipkin` pods are ready (`kubectl get pods`), and that the apps have the `tracing` settings (`kubectl exec deploy/currency-exchange -- env \| grep -E 'ZIPKIN\|RABBIT'`). After changing the ConfigMap, restart the apps. Spans are sent in batches, so wait a few seconds after a request. |
 | `zipkin` pod stays in `Init:0/1` (Kubernetes) | It is waiting for RabbitMQ. Check the `rabbitmq` pod with `kubectl logs deploy/rabbitmq`. |
+| `rabbitmq` pod is `OOMKilled` right after it starts (Kubernetes) | Newer container runtimes allow about 1 billion open files, and RabbitMQ 3.8 (Erlang 23) sizes a startup table from that limit. `kubernetes.yaml` sets `ERL_MAX_PORTS=65536` to cap it. Keep that setting, or use RabbitMQ 3.9 or later. |
+| `kubectl apply` reports `no matches for kind "HorizontalPodAutoscaler" in version "autoscaling/v2beta2"` | The cluster is Kubernetes 1.26 or later, where `v2beta2` was removed. Use `apiVersion: autoscaling/v2`, as `kubernetes.yaml` does. |
+| All Kubernetes objects disappeared | Docker Desktop recreated the cluster (after an upgrade, a reset, or a change to the number of nodes). Rebuild the images if they are gone, reinstall metrics-server, and run `kubectl apply -f kubernetes.yaml` again. |
 | Services in Kubernetes try to reach Eureka | `currency-exchange-service` and `currency-conversion-service` are on `docker-step-01`. Switch them to `main` and rebuild the images. |

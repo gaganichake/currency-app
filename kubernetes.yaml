@@ -59,6 +59,11 @@ spec:
           ports:
             - containerPort: 5672
             - containerPort: 15672
+          env:
+            # Newer container runtimes allow ~1 billion open files. Erlang before 24 (used by RabbitMQ 3.8)
+            # sizes a startup table from that limit and is OOMKilled at once. Cap it.
+            - name: ERL_MAX_PORTS
+              value: "65536"
           resources:
             requests:
               memory: 128Mi
@@ -221,8 +226,8 @@ spec:
       targetPort: 8000
 ---
 # Scales currency-exchange between 1 and 3 pods when average CPU passes 50% of its request.
-# Needs metrics-server in the cluster. (autoscaling/v2beta2: the cluster is Kubernetes 1.22.)
-apiVersion: autoscaling/v2beta2
+# Needs metrics-server in the cluster. autoscaling/v2 is the stable API (Kubernetes 1.23+; v2beta2 was removed in 1.26).
+apiVersion: autoscaling/v2
 kind: HorizontalPodAutoscaler
 metadata:
   name: currency-exchange
@@ -313,7 +318,7 @@ spec:
       targetPort: 8100
 ---
 # Same autoscaling rule as currency-exchange: 1 to 3 pods at 50% average CPU.
-apiVersion: autoscaling/v2beta2
+apiVersion: autoscaling/v2
 kind: HorizontalPodAutoscaler
 metadata:
   name: currency-conversion
