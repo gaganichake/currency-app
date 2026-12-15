@@ -46,8 +46,8 @@ services:
       SPRING_RABBITMQ_HOST: rabbitmq
       SPRING_ZIPKIN_SENDER_TYPE: rabbit
       CURRENCY_EXCHANGE_URL: http://currency-exchange:8000
-  api-gateway:
-    image: currency/api-gateway:0.0.1-SNAPSHOT
+  api-gateway: # 'main' branch: Spring Boot 3, traces with Micrometer Tracing + OpenTelemetry (OTLP)
+    image: currency/api-gateway:0.0.2-SNAPSHOT
     build:
       context: ../api-gateway
       dockerfile: Dockerfile
@@ -59,14 +59,24 @@ services:
     depends_on:
       naming-server:
         condition: service_healthy
-      rabbitmq:
-        condition: service_healthy
+      otel-collector:
+        condition: service_started
     environment:
       EUREKA.CLIENT.SERVICEURL.DEFAULTZONE: http://naming-server:8761/eureka
-      SPRING.ZIPKIN.BASEURL: http://zipkin-server:9411/
-      RABBIT_URI: amqp://guest:guest@rabbitmq:5672
-      SPRING_RABBITMQ_HOST: rabbitmq
-      SPRING_ZIPKIN_SENDER_TYPE: rabbit
+      MANAGEMENT_OTLP_TRACING_ENDPOINT: http://otel-collector:4318/v1/traces
+      # Send both W3C (traceparent) and B3 trace headers: the Boot 2 services (Sleuth) only read B3,
+      # so this keeps a request in one trace across the gateway and the services.
+      MANAGEMENT_TRACING_PROPAGATION_TYPE: w3c,b3
+  otel-collector: # receives the gateway's OTLP spans and forwards them to zipkin-server
+    image: otel/opentelemetry-collector-contrib:0.167.0
+    command: ["--config=/etc/otelcol/config.yaml"]
+    volumes:
+      - ./otel-collector-config.yaml:/etc/otelcol/config.yaml:ro
+    mem_limit: 256m
+    networks:
+      - currency-network
+    depends_on:
+      - zipkin-server
   naming-server:
     image: currency/naming-server:0.0.1-SNAPSHOT
     build:

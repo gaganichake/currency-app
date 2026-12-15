@@ -1,0 +1,35 @@
+# OpenTelemetry Collector configuration for docker-compose.yaml.
+# The api-gateway (Spring Boot 3, Micrometer Tracing) exports spans over OTLP to this collector,
+# which forwards them to the same Zipkin that the Boot 2 services reach through RabbitMQ.
+# kubernetes.yaml has the same configuration in its 'otel-collector' ConfigMap (with Zipkin at http://zipkin:9411).
+receivers:
+  otlp:
+    protocols:
+      grpc:
+        endpoint: 0.0.0.0:4317
+      http:
+        endpoint: 0.0.0.0:4318
+processors:
+  memory_limiter: # protect the collector itself: refuse data before it runs out of memory
+    check_interval: 1s
+    limit_mib: 200
+  batch: {} # send spans in batches
+exporters:
+  zipkin:
+    endpoint: http://zipkin-server:9411/api/v2/spans
+    sending_queue: # buffer spans in memory while Zipkin is slow or unavailable
+      enabled: true
+      queue_size: 5000
+    retry_on_failure: # and keep retrying
+      enabled: true
+      max_elapsed_time: 5m
+extensions:
+  health_check:
+    endpoint: 0.0.0.0:13133
+service:
+  extensions: [health_check]
+  pipelines:
+    traces:
+      receivers: [otlp]
+      processors: [memory_limiter, batch]
+      exporters: [zipkin]

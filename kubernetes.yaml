@@ -1,104 +1,138 @@
 # Kubernetes setup for the currency microservices: the Kubernetes counterpart of docker-compose.yaml.
 #
-# Uses the 'main' branches of currency-exchange-service and currency-conversion-service, which have
-# no Eureka client. Kubernetes Services do the service discovery and load balancing, so there is no
-# naming-server here. Trace spans go through RabbitMQ to Zipkin, as in docker-compose.yaml.
+# Uses the 'main' branches of currency-exchange-service, currency-conversion-service and api-gateway
+# (Spring Boot 3, Java 17). Kubernetes Services do the service discovery and load balancing, so there is
+# no naming-server here.
 #
 #   client ──► api-gateway :8765 (LoadBalancer) ──► currency-conversion :8100 ──► currency-exchange :8000
 #                                               └──────────────────────────────► currency-exchange :8000
-#   all three ──trace spans──► rabbitmq :5672 ──► zipkin :9411 (LoadBalancer, UI at http://localhost:9411/zipkin/)
 #
-# RabbitMQ is optional. To send spans straight to Zipkin over HTTP instead, set
-# SPRING_ZIPKIN_SENDER_TYPE to "web" in the 'tracing' ConfigMap; the rabbitmq objects can then be removed
-# (and RABBIT_URI and the init container from the zipkin Deployment).
+# Tracing: the apps create spans with Micrometer Tracing (OpenTelemetry bridge) and export them over OTLP
+# to an OpenTelemetry Collector, which batches, buffers and retries, and forwards them to Zipkin:
+#
+#   all three ──OTLP/HTTP :4318──► otel-collector ──► zipkin :9411 (LoadBalancer, UI at http://localhost:9411/zipkin/)
 #
 # Build the images into the local Docker daemon (Docker Desktop's Kubernetes uses it directly):
-#   docker build -t currency/currency-exchange-service:0.0.12-SNAPSHOT   ../currency-exchange-service
-#   docker build -t currency/currency-conversion-service:0.0.12-SNAPSHOT ../currency-conversion-service
-#   docker build -t currency/api-gateway:0.0.1-SNAPSHOT                  ../api-gateway
+#   docker build -t currency/currency-exchange-service:0.0.13-SNAPSHOT   ../currency-exchange-service
+#   docker build -t currency/currency-conversion-service:0.0.13-SNAPSHOT ../currency-conversion-service
+#   docker build -t currency/api-gateway:0.0.2-SNAPSHOT                  ../api-gateway
 #
 # Deploy / update:   kubectl apply -f kubernetes.yaml
 # Remove:            kubectl delete -f kubernetes.yaml
 # Autoscaling needs metrics-server (Docker Desktop does not ship it): see README section 5.
 # Test:              curl http://localhost:8765/currency-conversion/from/USD/to/INR/quantity/10
 
-# ─────────────────────────────── tracing (Zipkin) ───────────────────────────────
+# ─────────────────────────────── tracing ───────────────────────────────
 apiVersion: v1
 kind: ConfigMap
 metadata:
   name: tracing # read by all three apps (envFrom)
 data:
-  SPRING_ZIPKIN_SENDER_TYPE: rabbit # "rabbit": through RabbitMQ (buffered). "web": straight to Zipkin over HTTP.
-  SPRING_RABBITMQ_HOST: rabbitmq # used by the rabbit sender (default user guest/guest, port 5672)
-  SPRING_ZIPKIN_BASEURL: http://zipkin:9411/ # used by the web sender
-  # Tracing must not decide whether a pod is healthy: leave RabbitMQ out of /actuator/health.
-  MANAGEMENT_HEALTH_RABBIT_ENABLED: "false"
+  # Spring Boot's OTLP exporter sends spans here (OTLP over HTTP).
+  MANAGEMENT_OTLP_TRACING_ENDPOINT: http://otel-collector:4318/v1/traces
 ---
-# RabbitMQ: queues trace spans for Zipkin (queue "zipkin"). Internal only.
-# Management UI: kubectl port-forward svc/rabbitmq 15672:15672, then http://localhost:15672 (guest/guest).
+# OpenTelemetry Collector configuration: receive OTLP, forward to Zipkin.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: otel-collector
+data:
+  config.yaml: |
+    receivers:
+      otlp:
+        protocols:
+          grpc:
+            endpoint: 0.0.0.0:4317
+          http:
+            endpoint: 0.0.0.0:4318
+    processors:
+      memory_limiter: # protect the collector itself: refuse data before it runs out of memory
+        check_interval: 1s
+        limit_mib: 200
+      batch: {} # send spans in batches
+    exporters:
+      zipkin:
+        endpoint: http://zipkin:9411/api/v2/spans
+        sending_queue: # buffer spans in memory while Zipkin is slow or unavailable
+          enabled: true
+          queue_size: 5000
+        retry_on_failure: # and keep retrying
+          enabled: true
+          max_elapsed_time: 5m
+    extensions:
+      health_check:
+        endpoint: 0.0.0.0:13133
+    service:
+      extensions: [health_check]
+      pipelines:
+        traces:
+          receivers: [otlp]
+          processors: [memory_limiter, batch]
+          exporters: [zipkin]
+---
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: rabbitmq
+  name: otel-collector
   labels:
-    app: rabbitmq
+    app: otel-collector
 spec:
   replicas: 1
   selector:
     matchLabels:
-      app: rabbitmq
+      app: otel-collector
   template:
     metadata:
       labels:
-        app: rabbitmq
+        app: otel-collector
     spec:
       containers:
-        - name: rabbitmq
-          image: rabbitmq:3.8.12-management # same image as docker-compose.yaml
+        - name: otel-collector
+          image: otel/opentelemetry-collector-contrib:0.167.0
           imagePullPolicy: IfNotPresent
+          args: ["--config=/etc/otelcol/config.yaml"]
           ports:
-            - containerPort: 5672
-            - containerPort: 15672
-          env:
-            # Newer container runtimes allow ~1 billion open files. Erlang before 24 (used by RabbitMQ 3.8)
-            # sizes a startup table from that limit and is OOMKilled at once. Cap it.
-            - name: ERL_MAX_PORTS
-              value: "65536"
+            - containerPort: 4317 # OTLP gRPC
+            - containerPort: 4318 # OTLP HTTP
+            - containerPort: 13133 # health check
+          volumeMounts:
+            - name: config
+              mountPath: /etc/otelcol
           resources:
             requests:
-              memory: 128Mi
+              memory: 64Mi
             limits:
-              memory: 300Mi
+              memory: 256Mi
           readinessProbe:
-            exec:
-              command: ["rabbitmq-diagnostics", "-q", "ping"]
-            initialDelaySeconds: 10
-            periodSeconds: 10
-            timeoutSeconds: 5
+            httpGet:
+              path: /
+              port: 13133
           livenessProbe:
-            exec:
-              command: ["rabbitmq-diagnostics", "-q", "ping"]
-            initialDelaySeconds: 60
-            periodSeconds: 30
-            timeoutSeconds: 10
+            httpGet:
+              path: /
+              port: 13133
+      volumes:
+        - name: config
+          configMap:
+            name: otel-collector
 ---
 apiVersion: v1
 kind: Service
 metadata:
-  name: rabbitmq
+  name: otel-collector
   labels:
-    app: rabbitmq
+    app: otel-collector
 spec:
   type: ClusterIP
   selector:
-    app: rabbitmq
+    app: otel-collector
   ports:
-    - name: amqp
-      port: 5672
-      targetPort: 5672
-    - name: management
-      port: 15672
-      targetPort: 15672
+    - name: otlp-grpc
+      port: 4317
+      targetPort: 4317
+    - name: otlp-http
+      port: 4318
+      targetPort: 4318
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -116,19 +150,12 @@ spec:
       labels:
         app: zipkin
     spec:
-      initContainers: # wait for RabbitMQ, as depends_on does in docker-compose.yaml
-        - name: wait-for-rabbitmq
-          image: busybox:1.36
-          command: ["sh", "-c", "until nc -z rabbitmq 5672; do echo waiting for rabbitmq; sleep 2; done"]
       containers:
         - name: zipkin
           image: openzipkin/zipkin:2.23 # keeps traces in memory: they are lost when the pod restarts
           imagePullPolicy: IfNotPresent
           ports:
             - containerPort: 9411
-          env:
-            - name: RABBIT_URI # read spans from RabbitMQ; Zipkin still accepts spans over HTTP as well
-              value: amqp://guest:guest@rabbitmq:5672
           resources:
             requests:
               memory: 256Mi
@@ -183,8 +210,10 @@ spec:
     spec:
       containers:
         - name: currency-exchange
-          image: currency/currency-exchange-service:0.0.12-SNAPSHOT
-          imagePullPolicy: IfNotPresent # use the locally built image
+          image: currency/currency-exchange-service:0.0.13-SNAPSHOT
+          # Always: Docker Desktop's kind cluster keeps its own copy of an image per tag, so after a rebuild with the
+          # same tag it would keep running the old one. 'Always' makes each pod start fetch the current local image.
+          imagePullPolicy: Always
           ports:
             - containerPort: 8000
           envFrom:
@@ -200,16 +229,19 @@ spec:
             httpGet:
               path: /actuator/health/liveness
               port: 8000
+            timeoutSeconds: 3 # a busy JVM can take more than the default 1 s to answer
             periodSeconds: 5
             failureThreshold: 30
           readinessProbe:
             httpGet:
               path: /actuator/health/readiness
               port: 8000
+            timeoutSeconds: 3 # a busy JVM can take more than the default 1 s to answer
           livenessProbe:
             httpGet:
               path: /actuator/health/liveness
               port: 8000
+            timeoutSeconds: 3 # a busy JVM can take more than the default 1 s to answer
 ---
 apiVersion: v1
 kind: Service
@@ -238,6 +270,11 @@ spec:
     name: currency-exchange
   minReplicas: 1
   maxReplicas: 3
+  behavior:
+    scaleUp:
+      # Scale up only if CPU stays high for 3 minutes. A starting Spring Boot app uses a lot of CPU for a
+      # minute or two, which would otherwise add pods on every rollout (and can exhaust Docker Desktop's memory).
+      stabilizationWindowSeconds: 180
   metrics:
     - type: Resource
       resource:
@@ -273,8 +310,8 @@ spec:
     spec:
       containers:
         - name: currency-conversion
-          image: currency/currency-conversion-service:0.0.12-SNAPSHOT
-          imagePullPolicy: IfNotPresent
+          image: currency/currency-conversion-service:0.0.13-SNAPSHOT
+          imagePullPolicy: Always # see currency-exchange
           ports:
             - containerPort: 8100
           envFrom:
@@ -292,16 +329,19 @@ spec:
             httpGet:
               path: /actuator/health/liveness
               port: 8100
+            timeoutSeconds: 3 # a busy JVM can take more than the default 1 s to answer
             periodSeconds: 5
             failureThreshold: 30
           readinessProbe:
             httpGet:
               path: /actuator/health/readiness
               port: 8100
+            timeoutSeconds: 3 # a busy JVM can take more than the default 1 s to answer
           livenessProbe:
             httpGet:
               path: /actuator/health/liveness
               port: 8100
+            timeoutSeconds: 3 # a busy JVM can take more than the default 1 s to answer
 ---
 apiVersion: v1
 kind: Service
@@ -329,6 +369,11 @@ spec:
     name: currency-conversion
   minReplicas: 1
   maxReplicas: 3
+  behavior:
+    scaleUp:
+      # Scale up only if CPU stays high for 3 minutes. A starting Spring Boot app uses a lot of CPU for a
+      # minute or two, which would otherwise add pods on every rollout (and can exhaust Docker Desktop's memory).
+      stabilizationWindowSeconds: 180
   metrics:
     - type: Resource
       resource:
@@ -368,8 +413,8 @@ spec:
     spec:
       containers:
         - name: api-gateway
-          image: currency/api-gateway:0.0.1-SNAPSHOT
-          imagePullPolicy: IfNotPresent
+          image: currency/api-gateway:0.0.2-SNAPSHOT
+          imagePullPolicy: Always # see currency-exchange
           ports:
             - containerPort: 8765
           envFrom:
@@ -386,16 +431,19 @@ spec:
             httpGet:
               path: /actuator/health/liveness
               port: 8765
+            timeoutSeconds: 3 # a busy JVM can take more than the default 1 s to answer
             periodSeconds: 5
             failureThreshold: 30
           readinessProbe:
             httpGet:
               path: /actuator/health/readiness
               port: 8765
+            timeoutSeconds: 3 # a busy JVM can take more than the default 1 s to answer
           livenessProbe:
             httpGet:
               path: /actuator/health/liveness
               port: 8765
+            timeoutSeconds: 3 # a busy JVM can take more than the default 1 s to answer
 ---
 apiVersion: v1
 kind: Service
